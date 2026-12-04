@@ -2536,6 +2536,68 @@ function compact(root) {
   return root;
 }
 
+// Merge everything in the villa and garden that never moves into one mesh per material and per 12 m patch of
+// ground. Hundreds of draw calls become a few dozen, which is what tablet GPUs and browsers struggle with most;
+// the patches keep off-screen parts culled and tap-to-select raycasts short. Doors, animated fixtures, garden
+// life and placed items are left as they are.
+function bakeStatics() {
+  const skip = new Set([clouds, stars, reflector, waterPick, ring]);
+  doors.forEach(d => d.panels.forEach(p => { skip.add(p.g); compact(p.g); }));   // a door's frame and handles become one mesh that still slides
+  koi.forEach(k => skip.add(k.f)); butterflies.forEach(b => skip.add(b.g));
+  ambientTicks.forEach(o => skip.add(o));
+  scene.updateMatrixWorld(true);
+  const CELL = 12, groups = new Map(), centre = new THREE.Vector3();
+  // The model builder's plain colour materials (mt) never change once made, so baked parts that differ only in
+  // colour can share one material with the colour stored per vertex. Placed items keep their own materials.
+  const plain = new Set(matCache.values()), shared = new Map();
+  const sharedMat = m => {
+    const k = [m.roughness, m.metalness, m.emissive.getHex(), m.emissiveIntensity].join('|');
+    if (!shared.has(k)) shared.set(k, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: m.roughness, metalness: m.metalness, emissive: m.emissive, emissiveIntensity: m.emissiveIntensity }));
+    return shared.get(k);
+  };
+  const take = o => {
+    const m = o.material, g = o.geometry;
+    if (Array.isArray(m) || m.transparent || m.isShaderMaterial || !o.frustumCulled || !g.attributes.normal || g.attributes.color || Object.keys(g.morphAttributes).length || o.matrixWorld.determinant() < 0) return;
+    if (!g.boundingSphere) g.computeBoundingSphere();
+    centre.copy(g.boundingSphere.center).applyMatrix4(o.matrixWorld);
+    const mat = plain.has(m) ? sharedMat(m) : m;
+    const key = [mat.uuid, g.index ? 1 : 0, o.castShadow ? 1 : 0, o.receiveShadow ? 1 : 0, o.userData.noRay ? 1 : 0,
+      Object.keys(g.attributes).sort().map(n => n + g.attributes[n].itemSize).join(), Math.floor(centre.x / CELL), Math.floor(centre.z / CELL)].join('|');
+    if (!groups.has(key)) groups.set(key, { o, mat, list: [] });
+    groups.get(key).list.push(o);
+  };
+  const bakedGeo = (o, mat) => {
+    const g = o.geometry.clone().applyMatrix4(o.matrixWorld);
+    if (mat.vertexColors) {
+      const n = g.attributes.position.count, c = o.material.color, a = new Float32Array(n * 3);
+      for (let i = 0; i < n; i++) { a[i * 3] = c.r; a[i * 3 + 1] = c.g; a[i * 3 + 2] = c.b; }
+      g.setAttribute('color', new THREE.BufferAttribute(a, 3));
+    }
+    return g;
+  };
+  const visit = o => {
+    if (skip.has(o) || o.userData.rec || o.userData.tick || !o.visible) return;
+    if (o.isMesh && !o.isInstancedMesh && !o.children.length) take(o);
+    o.children.forEach(visit);
+  };
+  scene.children.forEach(visit);
+  let before = 0, after = 0;
+  for (const { o: first, mat, list } of groups.values()) {
+    if (list.length < 2) continue;
+    const merged = mergeGeometries(list.map(o => bakedGeo(o, mat)), false);
+    if (!merged) continue;
+    merged.computeBoundingSphere(); merged.computeBoundingBox();
+    const mesh = new THREE.Mesh(merged, mat);
+    mesh.castShadow = first.castShadow; mesh.receiveShadow = first.receiveShadow;
+    if (first.userData.noRay) mesh.userData.noRay = true;
+    mesh.matrixAutoUpdate = false;
+    list.forEach(o => o.parent.remove(o));   // nothing has been drawn yet, so there are no GPU buffers to free
+    scene.add(mesh);
+    before += list.length; after++;
+  }
+  return { before, after };
+}
+
 /* ---------- placed items ---------- */
 const placed = [];
 const lampLights = [];
@@ -3216,36 +3278,56 @@ const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.
 composer.addPass(bloom);
 composer.addPass(new OutputPass());
 
-addEventListener('resize', () => {
+// Size the canvas, the bloom buffers and the pool reflection for the window and the current graphics setting
+let renderScale = 1;   // Fast mode lowers this a little if a tablet still can't keep up
+function sizeView() {
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
+  renderer.setPixelRatio(DPR * renderScale);
   renderer.setSize(innerWidth, innerHeight);
+  composer.setPixelRatio(DPR * renderScale);
   composer.setSize(innerWidth, innerHeight);
-  reflector.getRenderTarget().setSize(Math.round(innerWidth * DPR * 0.5), Math.round(innerHeight * DPR * 0.5));
+  const r = quality === 'high' ? 0.5 : 0.35;
+  if (quality !== 'fast') reflector.getRenderTarget().setSize(Math.round(innerWidth * DPR * r), Math.round(innerHeight * DPR * r));
   shadowsDirty();
-});
+}
+// Android sends resize before the new size settles when a tablet is rotated, so size again a moment later
+let resizeTimer = 0;
+addEventListener('resize', () => { sizeView(); clearTimeout(resizeTimer); resizeTimer = setTimeout(sizeView, 300); });
+// Android can drop the GPU context when the browser goes to the background; three.js rebuilds it, then the shadows need redrawing
+canvas.addEventListener('webglcontextrestored', () => shadowsDirty());
 
 /* ---------- graphics quality ---------- */
 let usePost = true, shadowTimer = 0;
 // In balanced and fast modes shadows are redrawn only when something changes (and now and then for pets), not every frame
 function shadowsDirty() { renderer.shadowMap.needsUpdate = true; }
 const QUALITY_NAMES = { high: 'High', balanced: 'Balanced', fast: 'Fast' };
+// Fast mode keeps only the three warm lights nearest the viewer switched on. Always three, so the shaders
+// never need rebuilding, and whichever room you are in keeps its light.
+let lightTimer = 0;
+const NEAR_LIGHTS = 3, lightOrder = warmLights.map((l, i) => i);
+function nearLights() {
+  const p = camera.position, d = warmLights.map(l => l.position.distanceToSquared(p));
+  lightOrder.sort((a, b) => d[a] - d[b]);
+  lightOrder.forEach((i, k) => { warmLights[i].visible = k < NEAR_LIGHTS; });
+}
 function applyQuality(q, announce) {
   quality = q;
   const fast = q === 'fast', high = q === 'high';
   DPR = dprFor(q);
-  renderer.setPixelRatio(DPR);
-  renderer.setSize(innerWidth, innerHeight);
-  composer.setSize(innerWidth, innerHeight);
+  renderScale = 1;
   usePost = high;
   reflector.visible = !fast;
-  if (!fast) reflector.getRenderTarget().setSize(Math.round(innerWidth * DPR * (high ? 0.5 : 0.35)), Math.round(innerHeight * DPR * (high ? 0.5 : 0.35)));
+  sizeView();
+  // sharp texture filtering at grazing angles costs memory bandwidth, which tablet GPUs have little of
+  const aniso = high ? maxAniso : fast ? Math.min(2, maxAniso) : Math.min(4, maxAniso);
+  Object.values(TEX).forEach(t => { if (t.anisotropy !== aniso) { t.anisotropy = aniso; t.needsUpdate = true; } });
   renderer.shadowMap.autoUpdate = high;
   renderer.shadowMap.type = high ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
   const size = high ? SHADOW : fast ? 1024 : 2048;
   if (sun.shadow.mapSize.x !== size) { sun.shadow.mapSize.set(size, size); if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; } }
   // fewer lights make every surface cheaper to draw
-  warmLights.forEach((l, i) => { l.visible = !fast || i === 1 || i === 3 || i === 4; });
+  if (fast) nearLights(); else warmLights.forEach(l => { l.visible = true; });
   [canopyGlow, upperGlow, poolUp].forEach(l => { l.visible = !fast; });
   lampLights.forEach((l, i) => { l.visible = !fast || i < 2; });
   $('qualityBtn').textContent = 'Graphics: ' + QUALITY_NAMES[q];
@@ -3260,12 +3342,15 @@ $('qualityBtn').addEventListener('click', () => {
   applyQuality(next, true);
 });
 // If the game keeps running slowly and no setting was chosen, step down once or twice by itself
+// In Fast mode it instead draws at a slightly lower resolution, down to 70 %, which slower tablets need most.
 const perf = { t: 0, n: 0, checks: 0 };
 function watchFrameRate(rawDt) {
-  if (qualityChosen || mode === 'intro' || quality === 'fast' || document.hidden || rawDt > 0.5) return;
+  if (mode === 'intro' || document.hidden || rawDt > 0.5) { perf.t = 0; perf.n = 0; return; }
+  if (quality === 'fast' ? renderScale <= 0.7 : qualityChosen) return;
   perf.t += rawDt; perf.n++;
   if (perf.t < 4) return;
   const fps = perf.n / perf.t; perf.t = 0; perf.n = 0;
+  if (quality === 'fast') { if (fps < 30) { renderScale = Math.max(0.7, renderScale - 0.15); sizeView(); } return; }
   if (++perf.checks > 6) return;
   if (fps < 40) { applyQuality(quality === 'high' ? 'balanced' : 'fast'); toast('Switched to ' + QUALITY_NAMES[quality] + ' graphics for smoother play'); }
 }
@@ -3275,6 +3360,7 @@ function frame() {
   const rawDt = clock.getDelta(), dt = Math.min(rawDt, 0.05);
   watchFrameRate(rawDt);
   if (quality !== 'high' && (shadowTimer += dt) > (quality === 'fast' ? 2 : 0.5)) { shadowTimer = 0; shadowsDirty(); }
+  if (quality === 'fast' && (lightTimer += dt) > 0.4) { lightTimer = 0; nearLights(); }
   if (mode === 'walk') updateWalk(dt); else orbit.update();
   updateDoors(dt);
   const t = clock.elapsedTime;
@@ -3290,6 +3376,7 @@ window.VILLA = { THREE, scene, camera, ROOMS, block, materials: M, levels: { G, 
 
 fitOut();
 makeGardenLife();
+bakeStatics();
 collectStatics();
 loadSaved();
 { let t = 'day'; try { t = localStorage.getItem(TIME_KEY) || 'day'; } catch (e) { /* storage unavailable */ } timeOfDay = THEMES[t] ? t : 'day'; applyQuality(quality); }
