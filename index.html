@@ -94,6 +94,7 @@ button.primary:hover{background:#262c3d}
     <button id="invBtn">Inventory</button>
     <button id="modeBtn">Orbit view</button>
     <button id="timeBtn">Evening</button>
+    <button id="qualityBtn">Graphics</button>
     <button id="goBtn" aria-expanded="false">Go to</button>
     <button id="coordBtn">Coordinates</button>
     <button id="helpBtn" aria-label="Controls help">?</button>
@@ -114,6 +115,7 @@ button.primary:hover{background:#262c3d}
     <dt>Pet homes</dt><dd>Place a pen or hutch, then place a pet on its floor: it stays inside. Moving the pen takes its pets with it. "Follow me" lets a pet out</dd>
     <dt>Pool floats</dt><dd>Aim at the water to float a flamingo, ring, lilo or beach ball</dd>
     <dt>T</dt><dd>Switch between daytime and evening</dd>
+    <dt>Graphics</dt><dd>High, Balanced or Fast. Fast is chosen on tablets and phones, and the game switches down by itself if it runs slowly</dd>
     <dt>V</dt><dd>Switch between walking and orbit view</dd>
     <dt>C</dt><dd>Show coordinates, for placing objects later</dd>
     <dt>Touch</dt><dd>Left side of the screen moves, right side looks</dd>
@@ -185,8 +187,15 @@ const R2 = 8.1;   // top of upper roof
 
 /* ---------- renderer, scene, camera ---------- */
 const canvas = document.getElementById('c');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-const DPR = Math.min(window.devicePixelRatio || 1, 1.75);
+// Graphics quality: 'high' (bloom, live shadows, pool reflections), 'balanced', or 'fast' for tablets and phones.
+const QUALITY_KEY = 'casaLumen.quality';
+const isMobileDevice = matchMedia('(pointer: coarse)').matches || /Android|iPad|iPhone|Mobile/i.test(navigator.userAgent);
+let qualityChosen = null;
+try { qualityChosen = localStorage.getItem(QUALITY_KEY); } catch (e) { /* storage unavailable */ }
+let quality = ['high', 'balanced', 'fast'].includes(qualityChosen) ? qualityChosen : (isMobileDevice ? 'fast' : 'high');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: quality === 'high', powerPreference: 'high-performance' });
+const dprFor = q => Math.min(window.devicePixelRatio || 1, q === 'high' ? 1.75 : q === 'balanced' ? 1.25 : 1);
+let DPR = dprFor(quality);
 renderer.setPixelRatio(DPR);
 renderer.setSize(innerWidth, innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -2532,7 +2541,7 @@ const placed = [];
 const lampLights = [];
 for (let i = 0; i < 4; i++) { const l = new THREE.PointLight(0xffc489, 0, 7, 2); l.userData.free = true; scene.add(l); lampLights.push(l); }
 let lampPower = 5;
-function grabLight() { const l = lampLights.find(l => l.userData.free); if (!l) return null; l.userData.free = false; l.intensity = lampPower; return l; }
+function grabLight() { const l = lampLights.find(l => l.userData.free && l.visible); if (!l) return null; l.userData.free = false; l.intensity = lampPower; return l; }
 function addCols(rec) { for (const c of rec.cols) colliders.push(c); }
 function removeCols(rec) { for (const c of rec.cols) { const i = colliders.indexOf(c); if (i >= 0) colliders.splice(i, 1); } }
 function setTransform(rec, x, y, z, rot) {
@@ -2878,7 +2887,7 @@ function applyTime(name) {
   scene.fog.color.setHex(T.fog[0]); scene.fog.near = T.fog[1]; scene.fog.far = T.fog[2];
   renderer.toneMappingExposure = T.exposure;
   bloom.strength = T.bloom[0]; bloom.radius = T.bloom[1]; bloom.threshold = T.bloom[2];
-  hemi.color.setHex(T.hemi[0]); hemi.groundColor.setHex(T.hemi[1]); hemi.intensity = T.hemi[2];
+  hemi.color.setHex(T.hemi[0]); hemi.groundColor.setHex(T.hemi[1]); hemi.intensity = T.hemi[2] * (quality === 'fast' && !T.sky.disc ? 1.35 : 1);
   sun.color.setHex(T.sunCol); sun.intensity = T.sunI;
   sun.position.copy(sun.target.position).addScaledVector(sd, 130);
   ridgeMats.forEach((m, i) => m.color.setHex(T.ridges[i]));
@@ -2891,11 +2900,12 @@ function applyTime(name) {
   M.led.color.setRGB(...T.led); M.down.color.setRGB(...T.down); M.ledPool.color.setRGB(...T.ledPool);
   warmLights.forEach(l => { l.intensity = l.userData.base * (day ? l.userData.day : 1); });
   canopyGlow.intensity = 3.2 * T.canopy; upperGlow.intensity = 2.4 * T.canopy;
-  poolUp.intensity = T.pool[0]; poolGlow.opacity = T.pool[1]; poolGlow.emissiveIntensity = T.pool[2];
+  poolUp.intensity = T.pool[0]; poolGlow.opacity = T.pool[1] + (reflector.visible ? 0 : 0.38); poolGlow.emissiveIntensity = T.pool[2];
   reflector.material.uniforms.color.value.setHex(T.reflector);
   SHADE.emissiveIntensity = T.shade;
   lampPower = T.lamp; lampLights.forEach(l => { if (!l.userData.free) l.intensity = lampPower; });
   $('timeBtn').textContent = $('introTime').textContent = day ? 'Evening' : 'Daytime';
+  shadowsDirty();
   try { localStorage.setItem(TIME_KEY, timeOfDay); } catch (e) { /* storage unavailable */ }
 }
 function toggleTime() { applyTime(timeOfDay === 'day' ? 'evening' : 'day'); toast(timeOfDay === 'day' ? 'Daytime' : 'Evening'); }
@@ -3159,6 +3169,7 @@ function toast(msg) { const t = $('toast'); t.textContent = msg; t.style.display
 const SAVE_KEY = 'casaLumen.layout.v1';
 function layoutData() { return placed.map(r => ({ i: r.def.id, x: +r.x.toFixed(2), y: +r.y.toFixed(3), z: +r.z.toFixed(2), r: +r.rot.toFixed(3) })); }
 function save() {
+  shadowsDirty();
   try { localStorage.setItem(SAVE_KEY, JSON.stringify(layoutData())); } catch (e) { /* storage unavailable: layout lasts for this visit */ }
   $('count').textContent = placed.length ? `${placed.length} item${placed.length === 1 ? '' : 's'} placed · saved in this browser` : 'Nothing placed yet';
 }
@@ -3211,18 +3222,66 @@ addEventListener('resize', () => {
   renderer.setSize(innerWidth, innerHeight);
   composer.setSize(innerWidth, innerHeight);
   reflector.getRenderTarget().setSize(Math.round(innerWidth * DPR * 0.5), Math.round(innerHeight * DPR * 0.5));
+  shadowsDirty();
 });
+
+/* ---------- graphics quality ---------- */
+let usePost = true, shadowTimer = 0;
+// In balanced and fast modes shadows are redrawn only when something changes (and now and then for pets), not every frame
+function shadowsDirty() { renderer.shadowMap.needsUpdate = true; }
+const QUALITY_NAMES = { high: 'High', balanced: 'Balanced', fast: 'Fast' };
+function applyQuality(q, announce) {
+  quality = q;
+  const fast = q === 'fast', high = q === 'high';
+  DPR = dprFor(q);
+  renderer.setPixelRatio(DPR);
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+  usePost = high;
+  reflector.visible = !fast;
+  if (!fast) reflector.getRenderTarget().setSize(Math.round(innerWidth * DPR * (high ? 0.5 : 0.35)), Math.round(innerHeight * DPR * (high ? 0.5 : 0.35)));
+  renderer.shadowMap.autoUpdate = high;
+  renderer.shadowMap.type = high ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+  const size = high ? SHADOW : fast ? 1024 : 2048;
+  if (sun.shadow.mapSize.x !== size) { sun.shadow.mapSize.set(size, size); if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; } }
+  // fewer lights make every surface cheaper to draw
+  warmLights.forEach((l, i) => { l.visible = !fast || i === 1 || i === 3 || i === 4; });
+  [canopyGlow, upperGlow, poolUp].forEach(l => { l.visible = !fast; });
+  lampLights.forEach((l, i) => { l.visible = !fast || i < 2; });
+  $('qualityBtn').textContent = 'Graphics: ' + QUALITY_NAMES[q];
+  applyTime(timeOfDay);
+  shadowsDirty();
+  if (announce) toast('Graphics: ' + QUALITY_NAMES[q]);
+}
+$('qualityBtn').addEventListener('click', () => {
+  const order = ['high', 'balanced', 'fast'], next = order[(order.indexOf(quality) + 1) % 3];
+  qualityChosen = next;
+  try { localStorage.setItem(QUALITY_KEY, next); } catch (e) { /* storage unavailable */ }
+  applyQuality(next, true);
+});
+// If the game keeps running slowly and no setting was chosen, step down once or twice by itself
+const perf = { t: 0, n: 0, checks: 0 };
+function watchFrameRate(rawDt) {
+  if (qualityChosen || mode === 'intro' || quality === 'fast' || document.hidden || rawDt > 0.5) return;
+  perf.t += rawDt; perf.n++;
+  if (perf.t < 4) return;
+  const fps = perf.n / perf.t; perf.t = 0; perf.n = 0;
+  if (++perf.checks > 6) return;
+  if (fps < 40) { applyQuality(quality === 'high' ? 'balanced' : 'fast'); toast('Switched to ' + QUALITY_NAMES[quality] + ' graphics for smoother play'); }
+}
 
 const clock = new THREE.Clock();
 function frame() {
-  const dt = Math.min(clock.getDelta(), 0.05);
+  const rawDt = clock.getDelta(), dt = Math.min(rawDt, 0.05);
+  watchFrameRate(rawDt);
+  if (quality !== 'high' && (shadowTimer += dt) > (quality === 'fast' ? 2 : 0.5)) { shadowTimer = 0; shadowsDirty(); }
   if (mode === 'walk') updateWalk(dt); else orbit.update();
   updateDoors(dt);
   const t = clock.elapsedTime;
   updatePlacing(); updatePets(dt, t); tickItems(dt, t); updateHearts(dt); updateRing(t); updateHover(dt); updateGardenLife(dt, t);
   causticTex.offset.x += dt * 0.02; causticTex.offset.y += dt * 0.013;
   updateHud();
-  composer.render();
+  if (usePost) composer.render(); else renderer.render(scene, camera);
 }
 renderer.setAnimationLoop(frame);
 
@@ -3233,7 +3292,7 @@ fitOut();
 makeGardenLife();
 collectStatics();
 loadSaved();
-{ let t = 'day'; try { t = localStorage.getItem(TIME_KEY) || 'day'; } catch (e) { /* storage unavailable */ } applyTime(t); }
+{ let t = 'day'; try { t = localStorage.getItem(TIME_KEY) || 'day'; } catch (e) { /* storage unavailable */ } timeOfDay = THEMES[t] ? t : 'day'; applyQuality(quality); }
 setMode('intro');
 window.__villaReady = true;
 $('loading').style.display = 'none';

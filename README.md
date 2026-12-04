@@ -7,3 +7,5 @@ and settle pets into their homes.
 Play: https://dandsjh-ux.github.io/buildahouse/
 
 Controls: WASD to walk, mouse to look, I for the inventory, T for day/evening, V for orbit view, H for help.
+
+Graphics: the Graphics button switches between High, Balanced and Fast. Tablets and phones start on Fast.
