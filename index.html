@@ -202,6 +202,16 @@ renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+// Fast mode's shadow filter: four depth reads blended by position (a smooth one-texel edge) instead of the
+// seventeen that three.js's soft filter makes for every pixel, the single biggest texture cost on tablet GPUs.
+// It replaces the unfiltered BasicShadowMap path, which only Fast mode uses.
+THREE.ShaderChunk.shadowmap_pars_fragment = THREE.ShaderChunk.shadowmap_pars_fragment.replace(
+  'shadow = texture2DCompare( shadowMap, shadowCoord.xy, shadowCoord.z );',
+  `vec2 shTs = 1.0 / shadowMapSize, shSt = shadowCoord.xy * shadowMapSize - 0.5, shF = fract( shSt ), shUv = ( floor( shSt ) + 0.5 ) * shTs;
+			shadow = mix(
+				mix( texture2DCompare( shadowMap, shUv, shadowCoord.z ), texture2DCompare( shadowMap, shUv + vec2( shTs.x, 0.0 ), shadowCoord.z ), shF.x ),
+				mix( texture2DCompare( shadowMap, shUv + vec2( 0.0, shTs.y ), shadowCoord.z ), texture2DCompare( shadowMap, shUv + shTs, shadowCoord.z ), shF.x ),
+				shF.y );`);
 RectAreaLightUniformsLib.init();
 
 const scene = new THREE.Scene();
@@ -293,6 +303,12 @@ const M = {
   pond:    new THREE.MeshStandardMaterial({ color: 0x2c6f7c, roughness: 0.05, metalness: 0.2, transparent: true, opacity: 0.72, depthWrite: false, envMapIntensity: 1.6 }),
   dark:    new THREE.MeshStandardMaterial({ color: 0x1d2a2a, roughness: 1, side: THREE.DoubleSide }),
 };
+// Glass is drawn in one pass rather than three.js's default two for see-through double-sided materials.
+// Every pane has the same tint, so the layers blend to the same colour in any order.
+M.glass.forceSinglePass = true;
+// Materials that never change colour after they are made: merged parts that use them can share one material
+// with the colour, roughness and metalness stored per vertex (see sharedMat below).
+const plainMats = new Set([M.white, M.inner, M.stair, M.frame, M.cushion, M.lounger, M.trunk, M.wood, M.door, M.stone, M.soil, M.tile]);
 
 /* ---------- collision world ---------- */
 const colliders = [];
@@ -507,16 +523,10 @@ const skyMat = new THREE.ShaderMaterial({
 const sky = new THREE.Mesh(new THREE.SphereGeometry(900, 48, 24), skyMat);
 scene.add(sky);
 
-// Environment map from the sky, for reflections and soft fill light (rebuilt when the time of day changes)
-const pmrem = new THREE.PMREMGenerator(renderer);
-const envScene = new THREE.Scene();
-envScene.add(new THREE.Mesh(new THREE.SphereGeometry(900, 32, 16), skyMat));
-let envRT = null;
-function refreshEnv() {
-  if (envRT) envRT.dispose();
-  envRT = pmrem.fromScene(envScene, 0.02);
-  scene.environment = envRT.texture;
-}
+// No environment map. There used to be one made from this sky (PMREMGenerator.fromScene), but its camera sees only
+// 100 m and the sky sphere is 900 m away, so the map came out black: it added nothing to the picture but cost a
+// texture lookup on every pixel, and a rebuild at every change of time. Surfaces get their soft fill light from the
+// hemisphere light instead, as they in effect always did.
 
 // Stars (evening only)
 const stars = (() => {
@@ -533,9 +543,9 @@ const stars = (() => {
   return p;
 })();
 
-// Fair-weather clouds (daytime only)
-const clouds = new THREE.Group();
-scene.add(clouds);
+// Fair-weather clouds (daytime only): flat cards turned to face the middle of the scene, all in one mesh so they
+// take one draw call. They are so far away that from anywhere you can walk they look the same as sprites.
+let clouds;
 {
   const cv = document.createElement('canvas'); cv.width = 256; cv.height = 128;
   const x = cv.getContext('2d');
@@ -546,13 +556,19 @@ scene.add(clouds);
     x.fillStyle = gr; x.beginPath(); x.arc(cx, cy, r, 0, Math.PI * 2); x.fill();
   }
   const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace;
+  const cards = [], at = new THREE.Vector3();
   for (let i = 0; i < 18; i++) {
-    const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: t, transparent: true, depthWrite: false, fog: false, opacity: 0.92 }));
     const a = i / 18 * Math.PI * 2 + Math.random() * 0.3, r = 560 + Math.random() * 240, w = 200 + Math.random() * 230;
-    s.position.set(Math.cos(a) * r, 120 + Math.random() * 190, Math.sin(a) * r);
-    s.scale.set(w, w * 0.42, 1);
-    clouds.add(s);
+    at.set(Math.cos(a) * r, 120 + Math.random() * 190, Math.sin(a) * r);
+    const q = new THREE.PlaneGeometry(w, w * 0.42);
+    q.lookAt(at.clone().negate());   // face the middle of the scene
+    q.translate(at.x, at.y, at.z);
+    cards.push(q);
   }
+  clouds = new THREE.Mesh(mergeGeometries(cards), new THREE.MeshBasicMaterial({ map: t, transparent: true, depthWrite: false, fog: false, opacity: 0.92 }));
+  cards.forEach(q => q.dispose());
+  clouds.renderOrder = -1;   // the farthest see-through thing, so drawn first of them
+  scene.add(clouds);
 }
 
 // Mountain ridges
@@ -1104,6 +1120,8 @@ function teleport(s) {
   P.pos.set(s[1][0], s[1][1], s[1][2]); P.yaw = s[2]; P.pitch = s[3];
   P.vx = P.vz = P.vy = 0; camY = P.pos.y;
   if (mode !== 'walk') setMode('walk');
+  camera.position.set(P.pos.x, camY + P.eye, P.pos.z);
+  pickLights();   // light the new room at once, not at the next regular check
 }
 
 ui.menu.innerHTML = SPOTS.map((s, i) => (i === 0 || SPOTS[i - 1][4] !== s[4] ? `<div class="grp">${s[4]}</div>` : '') + `<button role="menuitem" data-i="${i}">${s[0]}</button>`).join('');
@@ -1250,7 +1268,11 @@ function updateDoors(dt) {
   const ref = mode === 'walk' ? P.pos : null;
   for (const d of doors) {
     const near = ref && Math.hypot(ref.x - d.x, ref.z - d.z) < d.r && Math.abs(ref.y - d.y) < 1.5;
-    d.t += ((near ? 1 : 0) - d.t) * Math.min(1, dt * 4);
+    const target = near ? 1 : 0;
+    if (d.t === target) continue;   // still: nothing to move
+    d.t += (target - d.t) * Math.min(1, dt * 4);
+    if (Math.abs(target - d.t) < 0.01) d.t = target;   // the last 1% can't be seen: finish, so the shadows can rest
+    castersMoved();
     const e = d.t * d.t * (3 - 2 * d.t);
     for (const p of d.panels) {
       const v = p.c0 + p.d * e, ax = p.axis;
@@ -1289,7 +1311,7 @@ const COL = { oak: 0xb48a5e, walnut: 0x6e4a32, char: 0x2e3036, linen: 0xe4ddd0, 
 const matCache = new Map();
 function mt(c, r = 0.7, m = 0, e = 0, ei = 1) {
   const k = c + '|' + r + '|' + m + '|' + e + '|' + ei;
-  if (!matCache.has(k)) matCache.set(k, new THREE.MeshStandardMaterial({ color: c, roughness: r, metalness: m, emissive: e, emissiveIntensity: ei }));
+  if (!matCache.has(k)) { const mat = new THREE.MeshStandardMaterial({ color: c, roughness: r, metalness: m, emissive: e, emissiveIntensity: ei }); matCache.set(k, mat); plainMats.add(mat); }
   return matCache.get(k);
 }
 function part(g, geo, c, x, y, z, o = {}) {
@@ -2504,7 +2526,55 @@ function castFrom(ndc, extra) {
 }
 function recFromHit(hits) { let o = hits.length ? hits[0].object : null; while (o && !(o.userData && o.userData.rec)) o = o.parent; return o ? o.userData.rec : null; }
 
-// Merge a model's still parts into one mesh per material, so a garden full of plants stays quick to draw.
+// One material for many plain-coloured parts: colour, roughness and metalness come from each vertex, so parts
+// made of different plain materials still merge into one mesh and one draw call (each draw call costs a tablet
+// browser far more than the triangles in it). Parts that glow get one such material per glow colour.
+const sharedMats = new Map();
+function vpbrVertex(sh) {
+  sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nattribute vec2 pbr;\nvarying vec2 vPbr;')
+    .replace('#include <begin_vertex>', '#include <begin_vertex>\n\tvPbr = pbr;');
+  sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec2 vPbr;');
+}
+function vpbrStd(sh) {
+  vpbrVertex(sh);
+  sh.fragmentShader = sh.fragmentShader.replace('#include <roughnessmap_fragment>', 'float roughnessFactor = vPbr.x;')
+    .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = vPbr.y;');
+}
+function vpbrLite(sh) {   // Fast mode has no reflections, so metal is darkened a little to look about as it does with them
+  vpbrVertex(sh);
+  sh.fragmentShader = sh.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>\n\tdiffuseColor.rgb *= 1.0 - 0.5 * vPbr.y;');
+}
+function sharedMat(m) {
+  const k = m.emissive.getHex() + '|' + m.emissiveIntensity;
+  if (!sharedMats.has(k)) {
+    const s = new THREE.MeshStandardMaterial({ vertexColors: true, emissive: m.emissive, emissiveIntensity: m.emissiveIntensity });
+    s.onBeforeCompile = vpbrStd; s.userData.vpbr = true;
+    sharedMats.set(k, s);
+  }
+  return sharedMats.get(k);
+}
+const mergeMat = m => plainMats.has(m) ? sharedMat(m) : m;
+// A part's geometry moved by `matrix`, ready to merge under `mat` (its colour, roughness and metalness written
+// into each vertex when `mat` is a shared one)
+function partGeo(o, matrix, mat) {
+  const g = o.geometry.clone().applyMatrix4(matrix);
+  if (mat.userData.vpbr && !g.attributes.pbr) {
+    const m = o.material, n = g.attributes.position.count, col = new Float32Array(n * 3), pbr = new Float32Array(n * 2);
+    for (let i = 0; i < n; i++) { col[i * 3] = m.color.r; col[i * 3 + 1] = m.color.g; col[i * 3 + 2] = m.color.b; pbr[i * 2] = m.roughness; pbr[i * 2 + 1] = m.metalness; }
+    g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    g.setAttribute('pbr', new THREE.BufferAttribute(pbr, 2));
+  }
+  return g;
+}
+// The vertex data a part will have once merged under `mat`: only parts that match can be merged together
+function attrKey(g, mat) {
+  const a = {};
+  for (const n in g.attributes) a[n] = g.attributes[n].itemSize;
+  if (mat.userData.vpbr) { a.color = 3; a.pbr = 2; }
+  return Object.keys(a).sort().map(n => n + a[n]).join();
+}
+
+// Merge a model's still parts into as few meshes as possible, so a garden full of plants stays quick to draw.
 // Models that animate (they have a tick) keep their parts.
 function compact(root) {
   if (root.userData.tick) return root;
@@ -2514,9 +2584,9 @@ function compact(root) {
     if (!o.isMesh || o.isInstancedMesh || !o.geometry.attributes.normal) return;
     const m = new THREE.Matrix4().multiplyMatrices(inv, o.matrixWorld);
     if (m.determinant() < 0) return;
-    const g = o.geometry, key = [o.material.uuid, g.index ? 1 : 0, o.castShadow ? 1 : 0, o.userData.noRay ? 1 : 0, Object.keys(g.attributes).sort().join()].join('|');
-    if (!groups.has(key)) groups.set(key, { mat: o.material, cast: o.castShadow, noRay: o.userData.noRay, geos: [] });
-    groups.get(key).geos.push(g.clone().applyMatrix4(m));
+    const g = o.geometry, mat = mergeMat(o.material), key = [mat.uuid, g.index ? 1 : 0, o.castShadow ? 1 : 0, o.userData.noRay ? 1 : 0, attrKey(g, mat)].join('|');
+    if (!groups.has(key)) groups.set(key, { mat, cast: o.castShadow, noRay: o.userData.noRay, geos: [] });
+    groups.get(key).geos.push(partGeo(o, m, mat));
     old.push(o);
   });
   if (old.length < 3) { groups.forEach(gr => gr.geos.forEach(g => g.dispose())); return root; }
@@ -2547,34 +2617,22 @@ function bakeStatics() {
   ambientTicks.forEach(o => skip.add(o));
   scene.updateMatrixWorld(true);
   const CELL = 12, groups = new Map(), centre = new THREE.Vector3();
-  // The model builder's plain colour materials (mt) never change once made, so baked parts that differ only in
-  // colour can share one material with the colour stored per vertex. Placed items keep their own materials.
-  const plain = new Set(matCache.values()), shared = new Map();
-  const sharedMat = m => {
-    const k = [m.roughness, m.metalness, m.emissive.getHex(), m.emissiveIntensity].join('|');
-    if (!shared.has(k)) shared.set(k, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: m.roughness, metalness: m.metalness, emissive: m.emissive, emissiveIntensity: m.emissiveIntensity }));
-    return shared.get(k);
-  };
+  // Plain-coloured parts share one material with the colour stored per vertex (sharedMat), and the still glass
+  // panes merge too (they all have the same tint, so the order they are drawn in doesn't change the colour).
+  // Placed items are not baked: they keep their own meshes so they can move.
   const take = o => {
     const m = o.material, g = o.geometry;
-    if (Array.isArray(m) || m.transparent || m.isShaderMaterial || !o.frustumCulled || !g.attributes.normal || g.attributes.color || Object.keys(g.morphAttributes).length || o.matrixWorld.determinant() < 0) return;
+    if (Array.isArray(m) || (m.transparent && m !== M.glass) || m.isShaderMaterial || !o.frustumCulled || !g.attributes.normal || Object.keys(g.morphAttributes).length || o.matrixWorld.determinant() < 0) return;
+    const mat = mergeMat(m);
+    if (g.attributes.color && !mat.vertexColors) return;
     if (!g.boundingSphere) g.computeBoundingSphere();
     centre.copy(g.boundingSphere.center).applyMatrix4(o.matrixWorld);
-    const mat = plain.has(m) ? sharedMat(m) : m;
     const key = [mat.uuid, g.index ? 1 : 0, o.castShadow ? 1 : 0, o.receiveShadow ? 1 : 0, o.userData.noRay ? 1 : 0,
-      Object.keys(g.attributes).sort().map(n => n + g.attributes[n].itemSize).join(), Math.floor(centre.x / CELL), Math.floor(centre.z / CELL)].join('|');
+      attrKey(g, mat), Math.floor(centre.x / CELL), Math.floor(centre.z / CELL)].join('|');
     if (!groups.has(key)) groups.set(key, { o, mat, list: [] });
     groups.get(key).list.push(o);
   };
-  const bakedGeo = (o, mat) => {
-    const g = o.geometry.clone().applyMatrix4(o.matrixWorld);
-    if (mat.vertexColors) {
-      const n = g.attributes.position.count, c = o.material.color, a = new Float32Array(n * 3);
-      for (let i = 0; i < n; i++) { a[i * 3] = c.r; a[i * 3 + 1] = c.g; a[i * 3 + 2] = c.b; }
-      g.setAttribute('color', new THREE.BufferAttribute(a, 3));
-    }
-    return g;
-  };
+  const bakedGeo = (o, mat) => partGeo(o, o.matrixWorld, mat);
   const visit = o => {
     if (skip.has(o) || o.userData.rec || o.userData.tick || !o.visible) return;
     if (o.isMesh && !o.isInstancedMesh && !o.children.length) take(o);
@@ -2603,7 +2661,7 @@ const placed = [];
 const lampLights = [];
 for (let i = 0; i < 4; i++) { const l = new THREE.PointLight(0xffc489, 0, 7, 2); l.userData.free = true; scene.add(l); lampLights.push(l); }
 let lampPower = 5;
-function grabLight() { const l = lampLights.find(l => l.userData.free && l.visible); if (!l) return null; l.userData.free = false; l.intensity = lampPower; return l; }
+function grabLight() { const l = lampLights.find(l => l.userData.free); if (!l) return null; l.userData.free = false; l.intensity = lampPower; return l; }
 function addCols(rec) { for (const c of rec.cols) colliders.push(c); }
 function removeCols(rec) { for (const c of rec.cols) { const i = colliders.indexOf(c); if (i >= 0) colliders.splice(i, 1); } }
 function setTransform(rec, x, y, z, rot) {
@@ -2614,19 +2672,20 @@ function setTransform(rec, x, y, z, rot) {
 }
 function spawn(d, x, y, z, rot) {
   const obj = d.pet ? d.build() : compact(d.build());
+  if (quality === 'fast') setLite(obj, true);
   scene.add(obj);
   const rec = { def: d, obj, x, y, z, rot, cols: [], light: null, pet: null };
   obj.userData.rec = rec;
   if (d.pet) rec.pet = { home: new THREE.Vector3(), heading: rot, state: 'idle', timer: Math.random() * 2, phase: 0, y, seed: Math.random() * 10, follow: false, jump: 0, excite: 0, target: null, walkT: 0, pen: null };
   setTransform(rec, x, y, z, rot);
   addCols(rec);
-  if (d.light) rec.light = grabLight();
+  if (d.light) { rec.light = grabLight(); if (rec.light) rec.light.position.set(x, y + d.light, z); pickLights(); }   // light the lamp straight away
   placed.push(rec);
   return rec;
 }
 function removeItem(rec) {
   scene.remove(rec.obj); disposeObj(rec.obj); removeCols(rec);
-  if (rec.light) { rec.light.intensity = 0; rec.light.userData.free = true; }
+  if (rec.light) { rec.light.intensity = 0; rec.light.userData.free = true; pickLights(); }
   const i = placed.indexOf(rec); if (i >= 0) placed.splice(i, 1);
 }
 
@@ -2664,12 +2723,12 @@ function startPlacing(d, rec = null) {
   if (placing) cancelPlacing();
   deselect();
   const ghost = d.build();
-  ghost.traverse(o => { if (o.isMesh) { o.material = o.material.clone(); o.material.transparent = true; o.material.opacity = Math.min(o.material.opacity, 0.6); o.material.depthWrite = false; o.castShadow = false; o.receiveShadow = false; } });
+  ghost.traverse(o => { if (o.isMesh) { o.material = quality === 'fast' && o.material.isMeshStandardMaterial ? liteOf(o.material, false) : o.material.clone(); o.material.transparent = true; o.material.opacity = Math.min(o.material.opacity, 0.6); o.material.depthWrite = false; o.castShadow = false; o.receiveShadow = false; } });
   const b = boundsOf(d);
   const foot = new THREE.Mesh(new THREE.PlaneGeometry(b.maxX - b.minX + 0.12, b.maxZ - b.minZ + 0.12), footMat.clone());
   foot.rotation.x = -Math.PI / 2; foot.position.set((b.minX + b.maxX) / 2, 0.02, (b.minZ + b.maxZ) / 2);
   ghost.add(foot); ghost.visible = false; scene.add(ghost);
-  if (rec) { rec.obj.visible = false; removeCols(rec); }
+  if (rec) { rec.obj.visible = false; removeCols(rec); shadowsDirty(); }
   placing = { def: d, ghost, foot, rec, rot: rec ? rec.rot : snapRot(viewYaw()), valid: false, has: false, x: 0, y: 0, z: 0, okShown: null };
   refreshBars();
 }
@@ -2677,7 +2736,7 @@ function endPlacing() { const p = placing; placing = null; scene.remove(p.ghost)
 function cancelPlacing() {
   if (!placing) return;
   const p = endPlacing();
-  if (p.rec) { p.rec.obj.visible = true; addCols(p.rec); }
+  if (p.rec) { p.rec.obj.visible = true; addCols(p.rec); shadowsDirty(); }
   refreshBars();
 }
 function commitPlace() {
@@ -2848,8 +2907,10 @@ function makeGardenLife() {
     const n = 260, pos = new Float32Array(n * 3), st = [];
     for (let i = 0; i < n; i++) st.push({ t: Math.random(), jet: i < 110, a: Math.random() * Math.PI * 2, v: 0.5 + Math.random() * 0.3 });
     const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    // the drops move every frame, so give the spray a fixed bounding sphere round the fountain for culling
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(FOUNT[0], 1.2, FOUNT[1]), 2.5);
     const p = new THREE.Points(g, new THREE.PointsMaterial({ color: 0xe6f8ff, size: 0.05, transparent: true, opacity: 0.8, depthWrite: false }));
-    p.frustumCulled = false; scene.add(p);
+    scene.add(p);
     spray = { p, pos, st };
   }
   const centres = [[22.5, 6], [37, 6], [24, 14], [40.5, 9.5], [31, -12], [39, -10], [22, 3.5], [42, 3]];
@@ -2873,12 +2934,19 @@ function makeGardenLife() {
   }
 }
 function updateGardenLife(dt, t) {
+  // Koi, fountain spray and butterflies are specks from far off: beyond a few dozen metres they are hidden and
+  // left still, which saves their draw calls whenever the garden is only in the distance.
+  const cp = camera.position, near = (x, z, r) => (cp.x - x) ** 2 + (cp.z - z) ** 2 < r * r;
+  const koiOn = near(POND[0], POND[1], 30);
   for (const k of koi) {
+    k.f.visible = koiOn;
+    if (!koiOn) continue;
     const a = t * k.sp + k.ph, s = Math.sign(k.sp);
     k.f.position.set(k.px + Math.cos(a) * k.r, -0.27 + Math.sin(t * 0.7 + k.ph) * 0.04, k.pz + Math.sin(a) * k.r);
     k.f.rotation.y = Math.atan2(-Math.sin(a) * s, Math.cos(a) * s) + Math.sin(t * 6 + k.ph) * 0.08;
   }
-  if (spray) {
+  if (spray) spray.p.visible = near(FOUNT[0], FOUNT[1], 45);
+  if (spray && spray.p.visible) {
     const [fx, fz] = FOUNT, { pos, st } = spray;
     for (let i = 0; i < st.length; i++) {
       const q = st[i];
@@ -2894,7 +2962,10 @@ function updateGardenLife(dt, t) {
     }
     spray.p.geometry.attributes.position.needsUpdate = true;
   }
-  if (butterflies[0] && butterflies[0].g.visible) for (const b of butterflies) {
+  const day = timeOfDay === 'day';
+  for (const b of butterflies) {
+    b.g.visible = day && near(b.cx, b.cz, 45);
+    if (!b.g.visible) continue;
     const a = t * b.sp + b.ph;
     const x = b.cx + Math.cos(a) * 1.5 + Math.sin(a * 2.3) * 0.5, z = b.cz + Math.sin(a * 1.3) * 1.1;
     const dx = -Math.sin(a) * 1.5 + Math.cos(a * 2.3) * 1.15, dz = Math.cos(a * 1.3) * 1.43;
@@ -2945,7 +3016,6 @@ function applyTime(name) {
   u.top.value.setHex(T.sky.top); u.mid.value.setHex(T.sky.mid); u.hor.value.setHex(T.sky.hor); u.glow.value.setHex(T.sky.glow);
   u.haze.value = T.sky.haze; u.disc.value = T.sky.disc; u.below.value = T.sky.below;
   if (T.sky.dir) u.sunDir.value.set(...T.sky.dir).normalize(); else u.sunDir.value.copy(sd);
-  refreshEnv();
   scene.fog.color.setHex(T.fog[0]); scene.fog.near = T.fog[1]; scene.fog.far = T.fog[2];
   renderer.toneMappingExposure = T.exposure;
   bloom.strength = T.bloom[0]; bloom.radius = T.bloom[1]; bloom.threshold = T.bloom[2];
@@ -2966,6 +3036,8 @@ function applyTime(name) {
   reflector.material.uniforms.color.value.setHex(T.reflector);
   SHADE.emissiveIntensity = T.shade;
   lampPower = T.lamp; lampLights.forEach(l => { if (!l.userData.free) l.intensity = lampPower; });
+  syncLites();
+  pickLights();   // by day the garden lights are off, so other lights take their places
   $('timeBtn').textContent = $('introTime').textContent = day ? 'Evening' : 'Daytime';
   shadowsDirty();
   try { localStorage.setItem(TIME_KEY, timeOfDay); } catch (e) { /* storage unavailable */ }
@@ -3105,6 +3177,7 @@ function petUpdate(rec, dt, t) {
   }
   o.position.y += (s.y - o.position.y) * Math.min(1, dt * 12);
   o.rotation.y = s.heading;
+  if (moving || s.jump > 0) castersMoved();
   animatePet(rec, moving, dt, t);
 }
 function animatePet(rec, moving, dt, t) {
@@ -3132,11 +3205,14 @@ function animatePet(rec, moving, dt, t) {
   u.rig.position.y = lift;
 }
 function updatePets(dt, t) { for (const r of placed) if (r.pet && r.obj.visible) petUpdate(r, dt, t); }
+let animatedPlaced = false;   // is anything placed that moves by itself (a ceiling fan, a swing)?
 function tickItems(dt, t) {
+  let anim = false;
   for (const r of placed) {
-    if (r.obj.userData.tick) r.obj.userData.tick(t, dt);
+    if (r.obj.userData.tick) { r.obj.userData.tick(t, dt); anim = true; }
     if (r.light) r.light.position.set(r.obj.position.x, r.obj.position.y + r.def.light, r.obj.position.z);
   }
+  animatedPlaced = anim;
 }
 
 /* ---------- inventory panel, bars, saving ---------- */
@@ -3298,19 +3374,59 @@ addEventListener('resize', () => { sizeView(); clearTimeout(resizeTimer); resize
 canvas.addEventListener('webglcontextrestored', () => shadowsDirty());
 
 /* ---------- graphics quality ---------- */
-let usePost = true, shadowTimer = 0;
-// In balanced and fast modes shadows are redrawn only when something changes (and now and then for pets), not every frame
+let usePost = true, shadowTimer = 0, animShadowTimer = 0;
+// In balanced and fast modes shadows are redrawn only when something changes, not every frame...
 function shadowsDirty() { renderer.shadowMap.needsUpdate = true; }
+// ...and, while something that casts one moves (a sliding door, a walking pet), a few times a second: at each
+// beat, if anything moved since the last redraw. So the last redraw comes just after the movement stops.
+let castersMovedSince = false;
+function castersMoved() { castersMovedSince = true; }
 const QUALITY_NAMES = { high: 'High', balanced: 'Balanced', fast: 'Fast' };
-// Fast mode keeps only the three warm lights nearest the viewer switched on. Always three, so the shaders
-// never need rebuilding, and whichever room you are in keeps its light.
+
+// Every point light costs every pixel on screen, whether it reaches it or not. Balanced and Fast switch on a fixed
+// number of them: the nearest that are giving light (a lamp nobody has placed, or a garden light by day, is not),
+// so whichever room you are in keeps its light. The number never changes, so the shaders never need rebuilding.
+const LIGHT_BUDGET = { balanced: 6, fast: 3 };
 let lightTimer = 0;
-const NEAR_LIGHTS = 3, lightOrder = warmLights.map((l, i) => i);
-function nearLights() {
-  const p = camera.position, d = warmLights.map(l => l.position.distanceToSquared(p));
-  lightOrder.sort((a, b) => d[a] - d[b]);
-  lightOrder.forEach((i, k) => { warmLights[i].visible = k < NEAR_LIGHTS; });
+function pickLights() {
+  const all = warmLights.concat(lampLights), n = LIGHT_BUDGET[quality];
+  if (!n) { all.forEach(l => { l.visible = true; }); return; }
+  const p = camera.position;
+  // a light that is on keeps its place until another is clearly nearer, so lights don't flick on and off in a doorway
+  const rank = all.map(l => [l, (l.intensity > 0 && !l.userData.free ? 0 : 1e9) + l.position.distanceToSquared(p) * (l.visible ? 0.8 : 1)]);
+  rank.sort((a, b) => a[1] - b[1]);
+  rank.forEach(([l], k) => { l.visible = k < n; });
 }
+
+// Fast mode shades with Lambert materials: plain diffuse light with no shiny highlights, several times cheaper per
+// pixel on a tablet GPU. Each full material gets a stand-in with the same
+// colour, texture, glow and see-through settings; leaving Fast mode puts the originals back.
+const liteMats = new Map();
+function syncLite(m, l) {
+  l.color.copy(m.color).multiplyScalar(1 - 0.5 * m.metalness);   // metal looks darker without its reflections
+  l.emissive.copy(m.emissive); l.emissiveIntensity = m.emissiveIntensity;
+  l.opacity = m.opacity; l.visible = m.visible;
+}
+function liteOf(m, cache = true) {
+  let l = cache && liteMats.get(m);
+  if (l) return l;
+  l = new THREE.MeshLambertMaterial({ map: m.map, emissiveMap: m.emissiveMap, vertexColors: m.vertexColors, transparent: m.transparent, depthWrite: m.depthWrite, side: m.side, alphaTest: m.alphaTest, fog: m.fog, toneMapped: m.toneMapped });
+  l.forceSinglePass = m.forceSinglePass;
+  if (m.userData.vpbr) l.onBeforeCompile = vpbrLite;
+  syncLite(m, l);
+  if (cache) liteMats.set(m, l);
+  return l;
+}
+function setLite(root, on) {
+  root.traverse(o => {
+    if (!o.isMesh || Array.isArray(o.material)) return;
+    if (on && o.material.isMeshStandardMaterial) { o.userData.fullMat = o.material; o.material = liteOf(o.material); }
+    else if (!on && o.userData.fullMat) { o.material = o.userData.fullMat; delete o.userData.fullMat; }
+  });
+}
+// the time of day changes some colours and glows: copy them to the stand-ins
+function syncLites() { liteMats.forEach((l, m) => syncLite(m, l)); }
+
 function applyQuality(q, announce) {
   quality = q;
   const fast = q === 'fast', high = q === 'high';
@@ -3323,13 +3439,15 @@ function applyQuality(q, announce) {
   const aniso = high ? maxAniso : fast ? Math.min(2, maxAniso) : Math.min(4, maxAniso);
   Object.values(TEX).forEach(t => { if (t.anisotropy !== aniso) { t.anisotropy = aniso; t.needsUpdate = true; } });
   renderer.shadowMap.autoUpdate = high;
-  renderer.shadowMap.type = high ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+  // Fast uses the Basic type, which here means the four-read filter set up next to the renderer
+  renderer.shadowMap.type = high ? THREE.PCFSoftShadowMap : fast ? THREE.BasicShadowMap : THREE.PCFShadowMap;
   const size = high ? SHADOW : fast ? 1024 : 2048;
   if (sun.shadow.mapSize.x !== size) { sun.shadow.mapSize.set(size, size); if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; } }
+  // cheaper materials in Fast mode
+  setLite(scene, fast);
   // fewer lights make every surface cheaper to draw
-  if (fast) nearLights(); else warmLights.forEach(l => { l.visible = true; });
+  pickLights();
   [canopyGlow, upperGlow, poolUp].forEach(l => { l.visible = !fast; });
-  lampLights.forEach((l, i) => { l.visible = !fast || i < 2; });
   $('qualityBtn').textContent = 'Graphics: ' + QUALITY_NAMES[q];
   applyTime(timeOfDay);
   shadowsDirty();
@@ -3341,16 +3459,16 @@ $('qualityBtn').addEventListener('click', () => {
   try { localStorage.setItem(QUALITY_KEY, next); } catch (e) { /* storage unavailable */ }
   applyQuality(next, true);
 });
-// If the game keeps running slowly and no setting was chosen, step down once or twice by itself
-// In Fast mode it instead draws at a slightly lower resolution, down to 70 %, which slower tablets need most.
+// If the game keeps running slowly and no setting was chosen, step down once or twice by itself.
+// In Fast mode it instead draws at a lower resolution, in 10 % steps down to 70 %, until it keeps above 45 fps.
 const perf = { t: 0, n: 0, checks: 0 };
 function watchFrameRate(rawDt) {
   if (mode === 'intro' || document.hidden || rawDt > 0.5) { perf.t = 0; perf.n = 0; return; }
   if (quality === 'fast' ? renderScale <= 0.7 : qualityChosen) return;
   perf.t += rawDt; perf.n++;
-  if (perf.t < 4) return;
+  if (perf.t < 3) return;
   const fps = perf.n / perf.t; perf.t = 0; perf.n = 0;
-  if (quality === 'fast') { if (fps < 30) { renderScale = Math.max(0.7, renderScale - 0.15); sizeView(); } return; }
+  if (quality === 'fast') { if (fps < 45) { renderScale = Math.max(0.7, Math.round(renderScale * 10 - 1) / 10); sizeView(); } return; }
   if (++perf.checks > 6) return;
   if (fps < 40) { applyQuality(quality === 'high' ? 'balanced' : 'fast'); toast('Switched to ' + QUALITY_NAMES[quality] + ' graphics for smoother play'); }
 }
@@ -3359,8 +3477,13 @@ const clock = new THREE.Clock();
 function frame() {
   const rawDt = clock.getDelta(), dt = Math.min(rawDt, 0.05);
   watchFrameRate(rawDt);
-  if (quality !== 'high' && (shadowTimer += dt) > (quality === 'fast' ? 2 : 0.5)) { shadowTimer = 0; shadowsDirty(); }
-  if (quality === 'fast' && (lightTimer += dt) > 0.4) { lightTimer = 0; nearLights(); }
+  if (quality !== 'high') {
+    const fast = quality === 'fast';
+    if ((shadowTimer += dt) >= (fast ? 0.5 : 0.25)) { shadowTimer = 0; if (castersMovedSince) { castersMovedSince = false; shadowsDirty(); } }
+    // items that move by themselves only sway a little: their shadows follow now and then
+    if (animatedPlaced && (animShadowTimer += dt) >= (fast ? 2 : 0.5)) { animShadowTimer = 0; shadowsDirty(); }
+  }
+  if (LIGHT_BUDGET[quality] && (lightTimer += dt) > 0.4) { lightTimer = 0; pickLights(); }
   if (mode === 'walk') updateWalk(dt); else orbit.update();
   updateDoors(dt);
   const t = clock.elapsedTime;
