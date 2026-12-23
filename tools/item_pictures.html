@@ -1,0 +1,21 @@
+<!DOCTYPE html><meta charset="utf-8"><title>Draw the inventory pictures</title>
+<!-- Draws assets/items.webp, the sheet of small pictures the inventory shows.  Open this page from a local web server
+     after changing js/items.js, press Save, and put the file in assets/. -->
+<p><button id="save">Save items.webp</button></p><canvas id="sheet"></canvas>
+<script type="importmap">{"imports":{"three":"../vendor/three.module.min.js"}}</script>
+<script type="module">
+import * as THREE from 'three'; import { loadTiles, Batch, MAT, U, movingMesh } from '../js/render.js'; import { DEFS } from '../js/items.js'; import { modelOf, standing, puppet } from '../js/model.js';
+const COLS = 13, PX = 128, BIG = 384, sheet = document.getElementById('sheet'); sheet.width = COLS * PX; sheet.height = Math.ceil(DEFS.length / COLS) * PX; const x = sheet.getContext('2d'); x.imageSmoothingQuality = 'high';
+const cv = document.createElement('canvas'), r = new THREE.WebGLRenderer({ canvas: cv, antialias: true, alpha: true, preserveDrawingBuffer: true }); r.outputColorSpace = THREE.LinearSRGBColorSpace; r.setPixelRatio(1); r.setSize(BIG, BIG, false); r.setClearColor(0, 0); await loadTiles('../assets/textures.webp', r);
+U.uAmb.value.set(0.80, 0.83, 0.88); U.uSun.value.set(0.50, 0.44, 0.33); U.uLamp.value.set(0.16, 0.14, 0.10);
+const cam = new THREE.PerspectiveCamera(24, 1, 0.05, 200), v = new THREE.Vector3();
+DEFS.forEach((d, i) => {
+  const s = new THREE.Scene(), m = modelOf(d), b = m.bounds, env = { room: null, sun: 0.75, h: b.h }; if (m.still) new Batch(s, MAT.world, 1).add(1, standing(m.still, 0, 0, 0, 0, env)); if (m.clear) new Batch(s, MAT.clear, 5).add(1, standing(m.clear, 0, 0, 0, 0, env, true));
+  if (m.moving) { const p = puppet(d); p.root.updateMatrixWorld(true); s.add(movingMesh(m.moving, p.bones, [0.95, 0.6, 0.1])); }
+  s.traverse(o => { o.frustumCulled = false; }); const c = new THREE.Vector3((b.minX + b.maxX) / 2, b.h / 2, (b.minZ + b.maxZ) / 2), dir = new THREE.Vector3(0.62, b.h < 0.15 ? 1.1 : 0.5, 1).normalize(); let far = Math.hypot(b.maxX - b.minX, b.h, b.maxZ - b.minZ) * 2.6;
+  // step closer until the corners of the thing just fill the picture
+  for (let k = 0; k < 6; k++) { cam.position.copy(c).addScaledVector(dir, far); cam.lookAt(c); cam.updateMatrixWorld(); let q = 0; for (const X of [b.minX, b.maxX]) for (const Y of [0, b.h]) for (const Z of [b.minZ, b.maxZ]) { v.set(X, Y, Z).project(cam); q = Math.max(q, Math.abs(v.x), Math.abs(v.y)); } far *= q / 0.93; }
+  r.render(s, cam); x.drawImage(cv, i % COLS * PX, Math.floor(i / COLS) * PX, PX, PX);
+});
+document.getElementById('save').onclick = () => { const a = document.createElement('a'); a.href = sheet.toDataURL('image/webp', 0.86); a.download = 'items.webp'; a.click(); }; window.done = true;
+</script>
