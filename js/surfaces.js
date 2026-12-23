@@ -34,7 +34,9 @@ export const WORDS = [
   W('polished', 'polished', 'Polished wood', 2.4, 'rubbed until it is smooth and shiny', 'The polished floor shines like a mirror.', ['glossy', 'smooth', 'slippery']),
   W('splintery', 'splintery', 'Splintery old boards', 1.6, 'with tiny sharp bits of wood that can go into your skin', 'Wear shoes on the splintery floor.', ['rough', 'prickly', 'jagged']),
 ];
-WORDS.forEach((w, i) => { w.layer = i + 1; w.tint = 0xffffff; });
+// What the inventory calls each one: the material only, so that learners work out for themselves how it feels
+const MATERIAL = { velvety: 'Curtain cloth', leathery: 'Elephant skin', rubbery: 'Gym mat', woolly: 'Knitted jumper', spongy: 'Foam' };
+WORDS.forEach((w, i) => { w.layer = i + 1; w.tint = 0xffffff; const m = w.name.slice(w.word.length + 1); w.material = MATERIAL[w.id] || m[0].toUpperCase() + m.slice(1); });
 
 // Ordinary finishes: paint colours (layer 0 is plain white) and everyday floors
 const plain = (id, name, layer, tint, size = 1, use = 'both') => ({ id, name, layer, tint, size, use, word: null });
